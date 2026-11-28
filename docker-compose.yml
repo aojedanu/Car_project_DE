@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: car_integrated_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-car_dw}
+      POSTGRES_USER: ${POSTGRES_USER:-car_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Define POSTGRES_PASSWORD in .env}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/00_schema.sql:/docker-entrypoint-initdb.d/00_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  etl:
+    build: .
+    container_name: car_integrated_etl
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-car_dw}
+      DB_USER: ${POSTGRES_USER:-car_user}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DATA_DIR: /app/data
+      CARS_FILE: ${CARS_FILE:-}
+      REGISTRATIONS_FILE: ${REGISTRATIONS_FILE:-}
+    volumes:
+      - ./data:/app/data:ro
+    profiles: ["etl"]
+
+volumes:
+  postgres_data:
