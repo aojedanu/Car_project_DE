@@ -158,11 +158,13 @@ def upsert_vehicle(cur, car, catalog_by_key):
         price = catalog.get("price")
     else:
         merged, price = car, None
+    if price is None:
+        price = car.get("price")
 
     cur.execute("""
         INSERT INTO dw.vehicles
-          (brand,name,type,weight,seats,engine,battery_capacity,hourse_power,fuel_type)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+          (brand,name,type,weight,seats,engine,battery_capacity,hourse_power,fuel_type,mean_price)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         ON CONFLICT (brand,name) DO UPDATE SET
           type=COALESCE(dw.vehicles.type,EXCLUDED.type),
           weight=COALESCE(dw.vehicles.weight,EXCLUDED.weight),
@@ -170,12 +172,13 @@ def upsert_vehicle(cur, car, catalog_by_key):
           engine=COALESCE(dw.vehicles.engine,EXCLUDED.engine),
           battery_capacity=COALESCE(dw.vehicles.battery_capacity,EXCLUDED.battery_capacity),
           hourse_power=COALESCE(dw.vehicles.hourse_power,EXCLUDED.hourse_power),
-          fuel_type=COALESCE(dw.vehicles.fuel_type,EXCLUDED.fuel_type)
+          fuel_type=COALESCE(dw.vehicles.fuel_type,EXCLUDED.fuel_type),
+          mean_price=COALESCE(dw.vehicles.mean_price,EXCLUDED.mean_price)
         RETURNING vehicle_id
     """, (merged["brand"], merged["name"], merged.get("type"), merged.get("weight"),
           merged.get("seats"), merged.get("engine"), merged.get("battery_capacity"),
-          integer(merged.get("hourse_power")), merged.get("fuel_type")))
-    return cur.fetchone()["vehicle_id"], price
+          integer(merged.get("hourse_power")), merged.get("fuel_type"), price))
+    return cur.fetchone()["vehicle_id"]
 
 def get_location(cur, row):
     locality = clean_text(first(row, "LOCALIDAD_VEHICULO", "locality"))
@@ -254,21 +257,20 @@ def run():
                 d = parse_date(first(row, "FEC_MATRICULA", "FEC_TRAMITE", "FEC_TRAMITACION", "registration_date"))
                 if not car or not d:
                     continue
-                vehicle_id, price = upsert_vehicle(cur, car, catalog_by_key)
+                vehicle_id = upsert_vehicle(cur, car, catalog_by_key)
                 location_id = get_location(cur, row)
                 env_id = get_environment(cur, row)
                 date_id = get_date(cur, d)
                 cur.execute("""
                   INSERT INTO dw.registrations
                     (vehicles_id,locations_id,environmental_specifications_id,
-                     dates_id,registration_number,mean_price)
-                  VALUES (%s,%s,%s,%s,1,%s)
+                     dates_id,registration_number)
+                  VALUES (%s,%s,%s,%s,1)
                   ON CONFLICT (vehicles_id,locations_id,
                                environmental_specifications_id,dates_id)
                   DO UPDATE SET
-                    registration_number=dw.registrations.registration_number+1,
-                    mean_price=COALESCE(dw.registrations.mean_price,EXCLUDED.mean_price)
-                """, (vehicle_id, location_id, env_id, date_id, price))
+                    registration_number=dw.registrations.registration_number+1
+                """, (vehicle_id, location_id, env_id, date_id))
                 count += 1
         connection.commit()
     print(f"ETL terminado. Filas de matriculación procesadas: {count}")
