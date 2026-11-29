@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS dw.vehicles (
     battery_capacity DOUBLE PRECISION,
     hourse_power INTEGER,
     fuel_type TEXT,
+    mean_price DOUBLE PRECISION,
     UNIQUE (brand, name)
 );
 
@@ -50,7 +51,6 @@ CREATE TABLE IF NOT EXISTS dw.registrations (
       REFERENCES dw.environmental_specifications(environmentalspec_id),
     dates_id DATE NOT NULL REFERENCES dw.dates(date_id),
     registration_number INTEGER NOT NULL DEFAULT 1,
-    mean_price DOUBLE PRECISION,
     UNIQUE (vehicles_id, locations_id,
             environmental_specifications_id, dates_id)
 );
