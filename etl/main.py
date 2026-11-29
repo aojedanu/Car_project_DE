@@ -41,6 +41,15 @@ def number(value):
     except ValueError:
         return None
 
+def price_number(value):
+    # Catalog prices use "," as thousands separator ("$1,100,000") and may be
+    # ranges ("$12,000-$15,000"): strip separators and average the range.
+    s = clean_text(value)
+    if not s:
+        return None
+    nums = [float(m.replace(",", "")) for m in re.findall(r"\d[\d,]*(?:\.\d+)?", s)]
+    return sum(nums) / len(nums) if nums else None
+
 def integer(value):
     n = number(value)
     return int(round(n)) if n is not None else None
@@ -103,7 +112,7 @@ def catalog_car(row):
     hp = integer(first(row, "HorsePower", "hourse_power", "horse_power"))
     seats = integer(first(row, "Seats", "NUM_PLAZAS", "NUM_PLAZAS_MAX"))
     fuel = clean_text(first(row, "Fuel Types", "fuel_type", "TIPO_ALIMENTACION_ITV"))
-    price = number(first(row, "Cars Prices", "price", "mean_price"))
+    price = price_number(first(row, "Cars Prices", "price", "mean_price"))
     return {
         "brand": brand.upper(), "name": name.upper(),
         "type": clean_text(first(row, "type", "Carroceria", "CARROCERIA")),
