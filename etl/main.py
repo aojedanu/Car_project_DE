@@ -3,17 +3,21 @@ import os
 import re
 import sys
 import unicodedata
+from collections import Counter, OrderedDict
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from datetime import datetime, date
 
 import pandas as pd
 import psycopg
 from psycopg.rows import dict_row
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
+EXCEL_EPOCH = date(1899, 12, 30)
 
 def clean_text(value):
-    if value is None or pd.isna(value):
+    if value is None:
+        return None
+    if isinstance(value, float) and pd.isna(value):
         return None
     s = str(value).strip()
     if not s or s.lower() in {"nan", "none", "null", "n/a", "na"}:
@@ -32,7 +36,6 @@ def number(value):
     if not s:
         return None
     s = s.replace(",", ".")
-    # Keep numeric portion; supports "3,982 cc", "630 hp", "70-85 hp".
     matches = re.findall(r"-?\d+(?:\.\d+)?", s)
     if not matches:
         return None
@@ -41,29 +44,40 @@ def number(value):
     except ValueError:
         return None
 
-def price_number(value):
-    # Catalog prices use "," as thousands separator ("$1,100,000") and may be
-    # ranges ("$12,000-$15,000"): strip separators and average the range.
-    s = clean_text(value)
-    if not s:
-        return None
-    nums = [float(m.replace(",", "")) for m in re.findall(r"\d[\d,]*(?:\.\d+)?", s)]
-    return sum(nums) / len(nums) if nums else None
-
 def integer(value):
     n = number(value)
     return int(round(n)) if n is not None else None
 
 def parse_date(value):
+    if value is None:
+        return None
+    if isinstance(value, float) and pd.isna(value):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
     s = clean_text(value)
     if not s:
         return None
-    # DGT files commonly use dd/mm/yyyy; pandas also handles Excel date cells.
+    # DGT exports store dates as Excel serial numbers (e.g. 45659.0 = 2025-01-31).
+    if re.fullmatch(r"\d{5}(?:\.0+)?", s):
+        return EXCEL_EPOCH + timedelta(days=int(float(s)))
     try:
         dt = pd.to_datetime(value, dayfirst=True, errors="coerce")
         return None if pd.isna(dt) else dt.date()
     except Exception:
         return None
+
+def clean_level(value):
+    # The source contains Excel formula errors (#ERROR!, #NAME?, ...) where the
+    # emissions level is unknown; store NULL instead of the error text.
+    s = clean_text(value)
+    if not s:
+        return None
+    if re.fullmatch(r"#[A-Z]+[!?]", s):
+        return None
+    return s
 
 def read_dataset(path):
     suffix = path.suffix.lower()
@@ -93,57 +107,82 @@ def find_file(explicit, patterns, description):
             return sorted(matches)[0]
     return None
 
-def first(row, *names):
-    # Match column names case/spacing/accents-insensitively.
-    indexed = {norm(k): v for k, v in row.items()}
+def indexed(row):
+    # Column lookup insensitive to case, spacing and accents, built once per row.
+    return {norm(k): v for k, v in row.items()}
+
+def get(indexed_row, *names):
     for name in names:
-        key = norm(name)
-        if key in indexed:
-            return indexed[key]
+        v = indexed_row.get(norm(name))
+        if v is None:
+            continue
+        if isinstance(v, float) and pd.isna(v):
+            continue
+        if isinstance(v, str) and not v.strip():
+            continue
+        return v
     return None
 
+# Normalized brand -> country of origin for dw.vehicles.country.
+# Source: etl/brand_countries.csv (brand,country — one row per brand).
+def load_brand_countries():
+    path = Path(__file__).resolve().with_name("brand_countries.csv")
+    mapping = {}
+    if not path.is_file():
+        print(f"Aviso: no encuentro {path.name}; dw.vehicles.country quedará vacío.", file=sys.stderr)
+        return mapping
+    with open(path, newline="", encoding="utf-8") as fh:
+        for row in csv.reader(fh):
+            if not row or len(row) < 2:
+                continue
+            brand, country = row[0].strip(), row[1].strip()
+            if not brand or brand.lower() == "brand":
+                continue
+            if country:
+                mapping[norm(brand)] = country
+    return mapping
+
+BRAND_COUNTRY = load_brand_countries()
+
 def catalog_car(row):
-    brand = clean_text(first(row, "Company Names", "brand", "MARCA", "MARCA_ITV"))
-    name = clean_text(first(row, "Cars Names", "name", "model", "MODELO_ITV"))
+    idx = indexed(row)
+    brand = clean_text(get(idx, "Company Names", "brand", "MARCA", "MARCA_ITV"))
+    name = clean_text(get(idx, "Cars Names", "name", "model", "MODELO_ITV"))
     if not brand or not name:
         return None
-    engine = clean_text(first(row, "Engines", "engine", "MOTOR"))
-    cc = number(first(row, "CC/Battery Capacity", "CILINDRADA_ITV", "battery_capacity"))
-    hp = integer(first(row, "HorsePower", "hourse_power", "horse_power"))
-    seats = integer(first(row, "Seats", "NUM_PLAZAS", "NUM_PLAZAS_MAX"))
-    fuel = clean_text(first(row, "Fuel Types", "fuel_type", "TIPO_ALIMENTACION_ITV"))
-    price = price_number(first(row, "Cars Prices", "price", "mean_price"))
+    cc = number(get(idx, "CC/Battery Capacity", "CILINDRADA_ITV", "battery_capacity"))
     return {
         "brand": brand.upper(), "name": name.upper(),
-        "type": clean_text(first(row, "type", "Carroceria", "CARROCERIA")),
-        "weight": number(first(row, "weight", "TARA", "MASA_ORDEN_MARCHA_ITV")),
-        "seats": seats, "engine": engine,
-        "battery_capacity": cc if (fuel and any(x in norm(fuel) for x in ["ELECTRIC", "HYBRID", "PLUGIN"])) else None,
-        "hourse_power": hp, "fuel_type": fuel, "price": price,
-        "cc": cc
+        "type": clean_text(get(idx, "type", "Carroceria", "CARROCERIA")),
+        "weight": number(get(idx, "weight", "TARA", "MASA_ORDEN_MARCHA_ITV")),
+        "seats": integer(get(idx, "Seats", "NUM_PLAZAS", "NUM_PLAZAS_MAX")),
+        "engine": clean_text(get(idx, "Engines", "engine", "MOTOR")),
+        "battery_capacity": cc,
+        "horse_power": integer(get(idx, "HorsePower", "horse_power", "hourse_power")),
+        "fuel_type": clean_text(get(idx, "Fuel Types", "fuel_type", "TIPO_ALIMENTACION_ITV")),
+        "wh_km_intake": None,
+        "country": None,
     }
 
-def registration_car(row):
-    brand = clean_text(first(row, "MARCA_ITV", "MARCA_VEHICULO_BASE", "FABRICANTE_ITV"))
-    name = clean_text(first(row, "MODELO_ITV", "MODELO", "VERSION_ITV"))
-    if not brand:
-        brand = clean_text(first(row, "FABRICANTE_ITV"))
-    if not name:
-        name = clean_text(first(row, "VERSION_ITV", "VARIANTE_ITV"))
-    if not brand or not name:
-        return None
-    fuel_code = clean_text(first(row, "CATEGORIA_VEHICULO_ELECTRICO", "TIPO_ALIMENTACION_ITV", "COD_PROPULSION_ITV"))
-    return {
-        "brand": brand.upper(), "name": name.upper(),
-        "type": clean_text(first(row, "CARROCERIA", "COD_TIPO")),
-        "weight": number(first(row, "MASA_ORDEN_MARCHA_ITV", "TARA")),
-        "seats": integer(first(row, "NUM_PLAZAS", "NUM_PLAZAS_MAX")),
-        "engine": clean_text(first(row, "CILINDRADA_ITV")),
-        "battery_capacity": number(first(row, "AUTONOMIA_VEHICULO_ELECTRICO")),
-        "hourse_power": integer(first(row, "KW_ITV")) * 1.341 if integer(first(row, "KW_ITV")) else integer(first(row, "POTENCIA_ITV")),
-        "fuel_type": fuel_code, "price": None,
-        "cc": number(first(row, "CILINDRADA_ITV"))
-    }
+def resolve_key(key, csv_keys, csv_by_brand):
+    # Map a DGT (brand, model) onto the catalogue key when possible:
+    # exact match first, then brand/model containment ("MERCEDESBENZ" ~ "MERCEDES",
+    # "GOLF16TDI" contains "GOLF").
+    # Candidates are collected and sorted (longest model name, then lexicographic)
+    # so the result never depends on set iteration order: reloads must be stable.
+    if key in csv_keys:
+        return key
+    b, n = key
+    matches = []
+    for cb in csv_by_brand:
+        if cb == b or (len(cb) >= 4 and (cb in b or b in cb)):
+            for cn in csv_by_brand[cb]:
+                if cn in n or n in cn:
+                    matches.append((cb, cn))
+    if not matches:
+        return key
+    matches.sort(key=lambda t: (-len(t[1]), t[1], t[0]))
+    return matches[0]
 
 def conn():
     return psycopg.connect(
@@ -155,46 +194,31 @@ def conn():
         row_factory=dict_row
     )
 
-def upsert_vehicle(cur, car, catalog_by_key):
-    key = (norm(car["brand"]), norm(car["name"]))
-    catalog = catalog_by_key.get(key)
-    # Catalog provides richer specs/price; DGT values fill missing values.
-    if catalog:
-        merged = dict(car)
-        for k in ["type", "weight", "seats", "engine", "battery_capacity", "hourse_power", "fuel_type", "cc"]:
-            if merged.get(k) is None:
-                merged[k] = catalog.get(k)
-        price = catalog.get("price")
-    else:
-        merged, price = car, None
-    if price is None:
-        price = car.get("price")
-
+def upsert_vehicle(cur, rec):
     cur.execute("""
         INSERT INTO dw.vehicles
-          (brand,name,type,weight,seats,engine,battery_capacity,hourse_power,fuel_type,mean_price)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+          (brand,name,type,weight,seats,engine,battery_capacity,
+           horse_power,fuel_type,country,wh_km_intake)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         ON CONFLICT (brand,name) DO UPDATE SET
           type=COALESCE(dw.vehicles.type,EXCLUDED.type),
           weight=COALESCE(dw.vehicles.weight,EXCLUDED.weight),
           seats=COALESCE(dw.vehicles.seats,EXCLUDED.seats),
           engine=COALESCE(dw.vehicles.engine,EXCLUDED.engine),
           battery_capacity=COALESCE(dw.vehicles.battery_capacity,EXCLUDED.battery_capacity),
-          hourse_power=COALESCE(dw.vehicles.hourse_power,EXCLUDED.hourse_power),
+          horse_power=COALESCE(dw.vehicles.horse_power,EXCLUDED.horse_power),
           fuel_type=COALESCE(dw.vehicles.fuel_type,EXCLUDED.fuel_type),
-          mean_price=COALESCE(dw.vehicles.mean_price,EXCLUDED.mean_price)
+          country=COALESCE(dw.vehicles.country,EXCLUDED.country),
+          wh_km_intake=COALESCE(dw.vehicles.wh_km_intake,EXCLUDED.wh_km_intake)
         RETURNING vehicle_id
-    """, (merged["brand"], merged["name"], merged.get("type"), merged.get("weight"),
-          merged.get("seats"), merged.get("engine"), merged.get("battery_capacity"),
-          integer(merged.get("hourse_power")), merged.get("fuel_type"), price))
+    """, (rec["brand"], rec["name"], rec.get("type"), rec.get("weight"),
+          rec.get("seats"), rec.get("engine"), rec.get("battery_capacity"),
+          rec.get("horse_power"), rec.get("fuel_type"),
+          rec.get("country"), rec.get("wh_km_intake")))
     return cur.fetchone()["vehicle_id"]
 
-def get_location(cur, row):
-    locality = clean_text(first(row, "LOCALIDAD_VEHICULO", "locality"))
-    municipality = clean_text(first(row, "MUNICIPIO", "municipality"))
-    province = clean_text(first(row, "COD_PROVINCIA_VEH", "COD_PROVINCIA_MAT", "province_code"))
-    municipality_code = integer(first(row, "COD_MUNICIPIO_INE_VEH", "municipality_code"))
-    zip_code = integer(first(row, "CODIGO_POSTAL", "zip_code"))
+def upsert_location(cur, loc):
+    locality, municipality, province, municipality_code, zip_code = loc
     cur.execute("""
       INSERT INTO dw.locations
         (locality,municipality,province_code,municipality_code,zip_code)
@@ -205,21 +229,17 @@ def get_location(cur, row):
     """, (locality, municipality, province, municipality_code, zip_code))
     return cur.fetchone()["location_id"]
 
-def get_environment(cur, row):
-    co2 = integer(first(row, "CO2_ITV", "co2_emissions"))
-    level = clean_text(first(row, "NIVEL_EMISIONES_EURO_ITV", "emissions_level"))
-    wh = integer(first(row, "CONSUMO_WH_KM_ITV", "wh_km_intake"))
+def upsert_environment(cur, level):
     cur.execute("""
-      INSERT INTO dw.environmental_specifications
-        (co2_emissions,emissions_level,wh_km_intake)
-      VALUES (%s,%s,%s)
-      ON CONFLICT (co2_emissions,emissions_level,wh_km_intake)
-      DO UPDATE SET co2_emissions=EXCLUDED.co2_emissions
+      INSERT INTO dw.environmental_specifications (emissions_level)
+      VALUES (%s)
+      ON CONFLICT (emissions_level)
+      DO UPDATE SET emissions_level=EXCLUDED.emissions_level
       RETURNING environmentalspec_id
-    """, (co2, level, wh))
+    """, (level,))
     return cur.fetchone()["environmentalspec_id"]
 
-def get_date(cur, d):
+def upsert_date(cur, d):
     cur.execute("""
       INSERT INTO dw.dates (date_id,registration_date,day_of_week,month,day)
       VALUES (%s,%s,%s,%s,%s)
@@ -227,12 +247,175 @@ def get_date(cur, d):
     """, (d, d, d.strftime("%A"), d.month, d.day))
     return d
 
+def upsert_fact(cur, vehicle_id, location_id, env_id, d, seq, co2, boe_price):
+    cur.execute("""
+      INSERT INTO dw.registrations
+        (vehicles_id,locations_id,environmental_specifications_id,
+         dates_id,registration_number,co2_emissions,boe_price)
+      VALUES (%s,%s,%s,%s,%s,%s,%s)
+      ON CONFLICT (dates_id,locations_id,vehicles_id,registration_number)
+      DO UPDATE SET
+        environmental_specifications_id=EXCLUDED.environmental_specifications_id,
+        co2_emissions=EXCLUDED.co2_emissions,
+        boe_price=EXCLUDED.boe_price
+    """, (vehicle_id, location_id, env_id, d, seq, co2, boe_price))
+
+def column(df, *names):
+    for nm in names:
+        if nm in df.columns:
+            return df[nm].tolist()
+    return [None] * len(df)
+
+def build_vehicles(reg_df, catalog_by_key):
+    n = len(reg_df)
+    marca = column(reg_df, "MARCA_ITV", "MARCA_VEHICULO_BASE", "FABRICANTE_ITV")
+    modelo = column(reg_df, "MODELO_ITV", "MODELO", "VERSION_ITV", "VARIANTE_ITV")
+    carroceria = column(reg_df, "CARROCERIA", "COD_TIPO")
+    masa = column(reg_df, "MASA_ORDEN_MARCHA_ITV", "TARA")
+    plazas = column(reg_df, "NUM_PLAZAS", "NUM_PLAZAS_MAX")
+    cilindrada = column(reg_df, "CILINDRADA_ITV")
+    kw = column(reg_df, "KW_ITV")
+    potencia = column(reg_df, "POTENCIA_ITV")
+    combustible = column(reg_df, "TIPO_COMBUSTIBLE", "TIPO_ALIMENTACION_ITV")
+    wh = column(reg_df, "CONSUMO_WH_KM_ITV")
+
+    dgt = {}
+    for i in range(n):
+        brand = clean_text(marca[i])
+        name = clean_text(modelo[i])
+        if not brand or not name:
+            continue
+        key = (norm(brand), norm(name))
+        agg = dgt.get(key)
+        if agg is None:
+            agg = {"brand": brand.upper(), "name": name.upper(), "type": None,
+                   "weight": None, "seats": None, "cc": None, "hp": None,
+                   "fuel": Counter(), "wh_sum": 0.0, "wh_n": 0}
+            dgt[key] = agg
+        if agg["type"] is None:
+            agg["type"] = clean_text(carroceria[i])
+        if agg["weight"] is None:
+            agg["weight"] = number(masa[i])
+        if agg["seats"] is None:
+            agg["seats"] = integer(plazas[i])
+        if agg["cc"] is None:
+            agg["cc"] = number(cilindrada[i])
+        if agg["hp"] is None:
+            k = integer(kw[i])
+            agg["hp"] = int(round(k * 1.341)) if k else integer(potencia[i])
+        fuel = clean_text(combustible[i])
+        if fuel:
+            agg["fuel"][fuel] += 1
+        w = number(wh[i])
+        if w and w > 0:
+            agg["wh_sum"] += w
+            agg["wh_n"] += 1
+
+    csv_keys = set(catalog_by_key)
+    csv_by_brand = {}
+    for key in csv_keys:
+        csv_by_brand.setdefault(key[0], set()).add(key[1])
+
+    final = OrderedDict()
+    for key, rec in catalog_by_key.items():
+        final[key] = dict(rec)
+
+    matched = 0
+    for key, agg in dgt.items():
+        target = resolve_key(key, csv_keys, csv_by_brand)
+        if target in final:
+            matched += 1
+            rec = final[target]
+            if rec.get("type") is None:
+                rec["type"] = agg["type"]
+            if rec.get("weight") is None:
+                rec["weight"] = agg["weight"]
+            if rec.get("seats") is None:
+                rec["seats"] = agg["seats"]
+            if rec.get("battery_capacity") is None:
+                rec["battery_capacity"] = agg["cc"]
+            if rec.get("horse_power") is None:
+                rec["horse_power"] = agg["hp"]
+            if agg["fuel"]:
+                rec["fuel_type"] = agg["fuel"].most_common(1)[0][0]
+            if agg["wh_n"]:
+                rec["_wh_sum"] = rec.get("_wh_sum", 0.0) + agg["wh_sum"]
+                rec["_wh_n"] = rec.get("_wh_n", 0) + agg["wh_n"]
+        else:
+            final[key] = {
+                "brand": agg["brand"], "name": agg["name"],
+                "type": agg["type"], "weight": agg["weight"],
+                "seats": agg["seats"], "engine": None,
+                "battery_capacity": agg["cc"], "horse_power": agg["hp"],
+                "fuel_type": agg["fuel"].most_common(1)[0][0] if agg["fuel"] else None,
+                "wh_km_intake": None, "country": None,
+                "_wh_sum": agg["wh_sum"], "_wh_n": agg["wh_n"],
+            }
+
+    for rec in final.values():
+        if rec.get("_wh_n"):
+            rec["wh_km_intake"] = round(rec["_wh_sum"] / rec["_wh_n"], 2)
+        else:
+            rec.setdefault("wh_km_intake", None)
+        rec["country"] = BRAND_COUNTRY.get(norm(rec["brand"]))
+
+    return final, dgt, matched
+
+def build_fact(reg_df, catalog_by_key):
+    n = len(reg_df)
+    marca = column(reg_df, "MARCA_ITV", "MARCA_VEHICULO_BASE", "FABRICANTE_ITV")
+    modelo = column(reg_df, "MODELO_ITV", "MODELO", "VERSION_ITV", "VARIANTE_ITV")
+    localidad = column(reg_df, "LOCALIDAD_VEHICULO", "locality")
+    municipio = column(reg_df, "MUNICIPIO", "municipality")
+    provincia = column(reg_df, "COD_PROVINCIA_VEH", "COD_PROVINCIA_MAT", "province_code")
+    cod_mun = column(reg_df, "COD_MUNICIPIO_INE_VEH", "municipality_code")
+    cp = column(reg_df, "CODIGO_POSTAL", "zip_code")
+    nivel = column(reg_df, "NIVEL_EMISIONES_EURO_ITV", "emissions_level")
+    fecha = column(reg_df, "FEC_MATRICULA", "FEC_TRAMITE", "FEC_TRAMITACION", "registration_date")
+    valor = column(reg_df, "VALOR_FISCAL")
+    co2 = column(reg_df, "CO2_ITV", "co2_emissions")
+
+    csv_keys = set(catalog_by_key)
+    csv_by_brand = {}
+    for key in csv_keys:
+        csv_by_brand.setdefault(key[0], set()).add(key[1])
+
+    skipped = 0
+    boe_rows = 0
+    co2_rows = 0
+    rows = []
+    seq_by_group = {}
+    for i in range(n):
+        brand = clean_text(marca[i])
+        name = clean_text(modelo[i])
+        d = parse_date(fecha[i])
+        if not brand or not name or not d:
+            skipped += 1
+            continue
+        key = resolve_key((norm(brand), norm(name)), csv_keys, csv_by_brand)
+        loc = (clean_text(localidad[i]), clean_text(municipio[i]),
+               clean_text(provincia[i]), integer(cod_mun[i]), integer(cp[i]))
+        level = clean_level(nivel[i])
+        boe_price = number(valor[i])
+        if boe_price is not None:
+            boe_rows += 1
+        emissions = number(co2[i])
+        if emissions is not None:
+            co2_rows += 1
+        # One row per registered vehicle. registration_number is a sequence
+        # (1..n) among the rows sharing the same model, date and location,
+        # in source-file order; it is not a licence plate.
+        group = (key, loc, d)
+        seq = seq_by_group.get(group, 0) + 1
+        seq_by_group[group] = seq
+        rows.append((key, loc, level, d, seq, emissions, boe_price))
+
+    return rows, skipped, boe_rows, co2_rows
+
 def run():
     cars_path = find_file(os.getenv("CARS_FILE"), ["CARDATA", "CARSDATA", "CARS", "VEHICLE"], "Dataset de coches")
     regs_path = find_file(os.getenv("REGISTRATIONS_FILE"), ["MATRIC", "REGISTRATION", "DGT"], "Dataset de matriculaciones")
     if not regs_path:
-        # If there are exactly two datasets and one is the catalog,
-        # treat the other file as the registrations source.
         all_files = [p for p in DATA_DIR.iterdir() if p.is_file() and p.suffix.lower() in {".csv",".xlsx",".xls"}]
         remaining = [p for p in all_files if p != cars_path]
         if len(remaining) == 1:
@@ -243,6 +426,7 @@ def run():
         raise FileNotFoundError("No detecto el dataset de matriculaciones. Define REGISTRATIONS_FILE en .env.")
     print(f"Matriculaciones: {regs_path}")
     reg_df = read_dataset(regs_path)
+
     catalog_by_key = {}
     if cars_path and cars_path != regs_path:
         print(f"Catálogo coches: {cars_path}")
@@ -254,35 +438,46 @@ def run():
     else:
         print("No se encontró catálogo separado; se integrará solo el dataset de matriculaciones.")
 
-    count = 0
+    vehicles, dgt, matched = build_vehicles(reg_df, catalog_by_key)
+    rows, skipped, boe_rows, co2_rows = build_fact(reg_df, catalog_by_key)
+
+    dgt_matched = matched
+    print(f"Modelos: catálogo={len(catalog_by_key)} dgt={len(dgt)} "
+          f"total_dim={len(vehicles)} dgt_matcheados_con_catálogo={dgt_matched}")
+    if dgt:
+        print(f"Match catálogo-DGT: {100 * dgt_matched / len(dgt):.1f}% de los modelos DGT")
+    print(f"Filas: leídas={len(reg_df)} descartadas={skipped} "
+          f"registros={len(rows)}")
+    total_rows = len(reg_df) - skipped
+    if total_rows:
+        print(f"Cobertura: boe_price={100 * boe_rows / total_rows:.1f}% "
+              f"co2={100 * co2_rows / total_rows:.1f}%")
+
     with conn() as connection:
         with connection.cursor() as cur:
-            # Load catalog records first so catalog-only vehicles also exist.
-            for car in catalog_by_key.values():
-                upsert_vehicle(cur, car, {})
-            for _, r in reg_df.iterrows():
-                row = r.to_dict()
-                car = registration_car(row)
-                d = parse_date(first(row, "FEC_MATRICULA", "FEC_TRAMITE", "FEC_TRAMITACION", "registration_date"))
-                if not car or not d:
-                    continue
-                vehicle_id = upsert_vehicle(cur, car, catalog_by_key)
-                location_id = get_location(cur, row)
-                env_id = get_environment(cur, row)
-                date_id = get_date(cur, d)
-                cur.execute("""
-                  INSERT INTO dw.registrations
-                    (vehicles_id,locations_id,environmental_specifications_id,
-                     dates_id,registration_number)
-                  VALUES (%s,%s,%s,%s,1)
-                  ON CONFLICT (vehicles_id,locations_id,
-                               environmental_specifications_id,dates_id)
-                  DO UPDATE SET
-                    registration_number=dw.registrations.registration_number+1
-                """, (vehicle_id, location_id, env_id, date_id))
-                count += 1
+            vehicle_ids = {key: upsert_vehicle(cur, rec)
+                           for key, rec in vehicles.items()}
+            loc_ids = OrderedDict()
+            for _, loc, _, _, _, _, _ in rows:
+                if loc not in loc_ids:
+                    loc_ids[loc] = upsert_location(cur, loc)
+            env_ids = OrderedDict()
+            for _, _, level, _, _, _, _ in rows:
+                if level not in env_ids:
+                    env_ids[level] = upsert_environment(cur, level)
+            dates_seen = set()
+            for _, _, _, d, _, _, _ in rows:
+                if d not in dates_seen:
+                    dates_seen.add(d)
+                    upsert_date(cur, d)
+            for vkey, loc, level, d, seq, emissions, boe_price in rows:
+                upsert_fact(cur, vehicle_ids[vkey], loc_ids[loc],
+                            env_ids[level], d, seq, emissions, boe_price)
         connection.commit()
-    print(f"ETL terminado. Filas de matriculación procesadas: {count}")
+
+    print(f"ETL terminado. Registros cargados: {len(rows)}; "
+          f"vehículos: {len(vehicle_ids)}; ubicaciones: {len(loc_ids)}; "
+          f"fechas: {len(dates_seen)}")
 
 if __name__ == "__main__":
     try:
