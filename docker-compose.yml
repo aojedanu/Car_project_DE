@@ -1,3 +1,4 @@
+
 services:
   postgres:
     image: postgres:17
@@ -36,6 +37,22 @@ services:
     volumes:
       - ./data:/app/data:ro
     profiles: ["etl"]
+
+  data_quality:
+    build: .
+    container_name: car_integrated_data_quality
+    depends_on:
+      etl:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-car_dw}
+      DB_USER: ${POSTGRES_USER:-car_user}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+    command: ["python", "tests/test_data_quality.py"]
+    profiles: ["etl"]
+    restart: "no"
 
 volumes:
   postgres_data:
