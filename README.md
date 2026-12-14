@@ -18,9 +18,9 @@ Car_project_DE/
 │   ├── main.py              # ETL/ELT pipeline (reads data, inserts into dw.*)
 │   └── brand_countries.csv  # Brand → country mapping for dw.vehicles.country
 └── data/                    # Datasets are copied here (ignored by Git)
-    ├── CarsDatasets2025.csv                      # Car catalogue (~1.2k models)
-    ├── matriculaciones_202501.xlsx               # Raw DGT registrations, January 2025 (~125k rows)
-    └── matriculaciones_202501_valoradas.xlsx      # DGT registrations with VALOR_FISCAL and TIPO_COMBUSTIBLE (ETL input)
+    ├── CarsDatasets2025.csv                      # Car catalogue
+    ├── matriculaciones_2025XX.xlsx               # Raw DGT registrations, one file per month (reference)
+    └── matriculaciones_2025XX_valoradas.xlsx      # DGT registrations with VALOR_FISCAL and TIPO_COMBUSTIBLE (ETL input)
 ```
 
 ## Prerequisites
@@ -48,10 +48,22 @@ CARS_FILE=CarsDatasets2025.csv
 | `POSTGRES_USER` | `car_user` | Owner of the database. |
 | `POSTGRES_PASSWORD` | `change_me` | Password for `car_user`; **set your own**. |
 | `POSTGRES_PORT` | `5432` | Host port published by Postgres (used by pgAdmin). |
-| `REGISTRATIONS_FILE` | `matriculaciones_202501_valoradas.xlsx` | File in `data/` with the registration records (valoradas version). |
+| `REGISTRATIONS_FILE` | `matriculaciones_202501_valoradas.xlsx` | File **or glob pattern** in `data/` with the registration records (valoradas version). |
 | `CARS_FILE` | `CarsDatasets2025.csv` | File in `data/` with the car catalogue. |
 
 `.env` is ignored by Git and never committed. Keep the password consistent with what you use in pgAdmin.
+
+`REGISTRATIONS_FILE` accepts a glob pattern to load several files in a single run; matching files are processed in sorted (month) order and folded into one load:
+
+```bash
+# Single month (the default above)
+docker compose --profile etl run --build --rm etl
+
+# Every 2025 month in one run (shell env overrides .env)
+REGISTRATIONS_FILE='matriculaciones_2025*.xlsx' docker compose --profile etl run --build --rm etl
+```
+
+When a pattern matches both the plain and the `_valoradas` variant of a month, only the valoradas file is loaded.
 
 ## Data
 
@@ -59,25 +71,26 @@ CARS_FILE=CarsDatasets2025.csv
 
 | Dataset (in the package) | Target folder |
 |---|---|
-| `CarsDatasets2025.csv` (~122 KB, car catalogue) | `data/` |
-| `matriculaciones_202501_valoradas.xlsx` (~34 MB, DGT registrations + fiscal values) | `data/` |
+| `CarsDatasets2025.csv` (car catalogue) | `data/` |
+| `matriculaciones_2025XX_valoradas.xlsx` (DGT registrations + fiscal values, one per month) | `data/` |
 
 ```bash
-cp CarsDatasets2025.csv matriculaciones_202501_valoradas.xlsx data/
+cp CarsDatasets2025.csv data/
+cp matriculaciones_2025*.xlsx data/      # all monthly files
 ```
 
 ```cmd
 :: Windows
 copy CarsDatasets2025.csv data\
-copy matriculaciones_202501_valoradas.xlsx data\
+copy matriculaciones_2025*.xlsx data\
 ```
 
-The ETL reads the **valoradas** file, which comes with two extra columns:
+The ETL reads the **valoradas** files, which come with two extra columns:
 
-- `VALOR_FISCAL` – fiscal value of the vehicle in euros (~80% coverage) → `dw.registrations.price`.
-- `TIPO_COMBUSTIBLE` – fuel as text (Gasolina, Diésel, Eléctrico, Híbridos…) → `dw.vehicles.fuel_type`.
+- `VALOR_FISCAL` – fiscal value of the vehicle in euros → `dw.registrations.boe_price` (strict: NULL when the source has no fiscal value, never replaced by a catalogue price).
+- `TIPO_COMBUSTIBLE` – fuel as text (Gasolina, Diésel, Eléctrico, Híbridos…) → `dw.vehicles.fuel_type`, normalised to English labels (Petrol, Diesel, Electric, Hybrid Petrol-Electric, Hybrid Diesel-Electric, Hydrogen, LPG/Ethanol Petrol).
 
-The plain `matriculaciones_202501.xlsx` is kept for reference only; point `REGISTRATIONS_FILE` at any other monthly file to load a different period.
+The plain `matriculaciones_2025XX.xlsx` files are kept for reference only; point `REGISTRATIONS_FILE` at any other monthly file — or at a glob pattern such as `matriculaciones_2025*.xlsx` to load every month in a single run.
 
 The datasets are mounted read-only into the ETL container (`./data:/app/data:ro`). Supported inputs are `.csv`, `.txt`, `.xlsx` and `.xls`. If you rename a file, update the matching variable in `.env`.
 
@@ -104,14 +117,15 @@ The ETL is registered behind the Compose profile `etl`, so a plain `docker compo
 When the load succeeds the logs end with:
 
 ```
-ETL terminado. Matriculaciones procesadas: 123842; hechos agregados: 94836; vehículos: 8516; ubicaciones: 9907; fechas: 30
+ETL terminado. Registros cargados: <N>; vehículos: <N>; ubicaciones: <N>; fechas: <N>
 ```
 
 Notes:
 
-- The ETL runs in a single transaction and commits at the end, so the tables look empty until that line appears. Aggregating January 2025 (~125k rows) takes a few minutes.
-- The fact table is aggregated: one row per vehicle/location/emissions-level/date combination, with `registration_number` = number of registrations in the group, `price` = average of `VALOR_FISCAL` (falling back to the catalogue price, then NULL) and `co2_emissions` = average CO2 of the group.
-- Re-running the ETL is idempotent: the aggregated values are overwritten with the same numbers instead of being double-counted.
+- The ETL runs in a single transaction and commits at the end, so the tables look empty until that line appears. Reading the monthly Excel files takes a few minutes.
+- The fact table is **row-level**: one row per registered vehicle. `registration_number` is a sequence `1..n` among the rows sharing the same model, date and location — it is not a licence plate.
+- Re-running the ETL is idempotent: every row is upserted on its natural key (`dates_id`, `locations_id`, `vehicles_id`, `registration_number`) with the same values instead of being duplicated.
+- With a glob pattern all matching files are read in one run and committed together.
 - `sql/00_schema.sql` is mounted into `/docker-entrypoint-initdb.d`, so it only executes on the first initialisation of the `postgres_data` volume. Use `docker compose down -v` (see below) if you need to reapply the DDL from scratch.
 - A one-off run is also supported: `docker compose --profile etl run --build --rm etl`.
 
@@ -140,31 +154,42 @@ UNION ALL SELECT 'environmental_specs',  count(*) FROM dw.environmental_specific
 UNION ALL SELECT 'dates',                count(*) FROM dw.dates
 UNION ALL SELECT 'registrations',        count(*) FROM dw.registrations;
 
--- Total units loaded (sum of the aggregated counts must equal the source rows)
-SELECT sum(registration_number) AS units FROM dw.registrations;
+-- One row per registered vehicle: coverage of the fiscal price and CO2 columns
+SELECT count(*) AS rows,
+       count(boe_price) AS with_price,
+       count(co2_emissions) AS with_co2
+FROM dw.registrations;
+
+-- Sequence integrity: every (model, location, date) group must hold exactly
+-- the sequence 1..n with no gaps or duplicates (expected: 0 broken groups)
+SELECT count(*) AS broken_groups
+FROM (
+    SELECT vehicles_id, locations_id, dates_id, count(*) AS n,
+           min(registration_number) AS lo,
+           max(registration_number) AS hi,
+           count(DISTINCT registration_number) AS distinct_n
+    FROM dw.registrations
+    GROUP BY vehicles_id, locations_id, dates_id
+) g
+WHERE g.lo <> 1 OR g.hi <> g.n OR g.distinct_n <> g.n;
 
 -- Sample of the fact table with its measures
-SELECT v.brand, v.name, r.dates_id, r.registration_number AS units,
-       r.price, r.co2_emissions
+SELECT v.brand, v.name, r.dates_id, r.registration_number,
+       r.boe_price, r.co2_emissions
 FROM dw.registrations r
 JOIN dw.vehicles v ON v.vehicle_id = r.vehicles_id
-ORDER BY r.registration_number DESC
+ORDER BY r.dates_id, r.registration_number
 LIMIT 10;
 
--- Models with several registrations in the same group (count > 1)
-SELECT count(*) AS multi_unit_groups
-FROM dw.registrations
-WHERE registration_number > 1;
-
--- Average price and CO2 per fuel type
+-- Average price and CO2 per fuel type (rows without a value are skipped by avg)
 SELECT v.fuel_type,
-       count(*) AS groups,
-       round(avg(r.price)) AS avg_price,
+       count(*) AS rows,
+       round(avg(r.boe_price)) AS avg_price,
        round(avg(r.co2_emissions)) AS avg_co2
 FROM dw.registrations r
 JOIN dw.vehicles v ON v.vehicle_id = r.vehicles_id
 GROUP BY v.fuel_type
-ORDER BY groups DESC;
+ORDER BY rows DESC;
 
 -- Vehicles by country of the brand
 SELECT country, count(*) FROM dw.vehicles GROUP BY country ORDER BY 2 DESC;
@@ -177,7 +202,7 @@ ORDER BY wh_km_intake
 LIMIT 10;
 
 -- Registrations per date
-SELECT dates_id, sum(registration_number) AS units
+SELECT dates_id, count(*) AS registrations
 FROM dw.registrations
 GROUP BY dates_id
 ORDER BY dates_id;
@@ -185,11 +210,12 @@ ORDER BY dates_id;
 
 Schema summary (`dw`):
 
-- `dw.vehicles` – model dimension built from the catalogue (base) plus DGT-only models: brand, name, `type`, `weight`, `seats`, `engine`, `battery_capacity` (battery capacity or displacement in cc), `horse_power`, `fuel_type` (from `TIPO_COMBUSTIBLE`), `country` (from `etl/brand_countries.csv`, brand → country) and `wh_km_intake` (average non-zero consumption from the DGT file). Catalogue prices stay out of the dimension: price lives in the fact table.
+- `dw.vehicles` – model dimension built from the catalogue (base) plus DGT-only models: brand, name, `type`, `weight`, `seats`, `engine`, `battery_capacity` (battery capacity or displacement in cc), `horse_power`, `fuel_type` (normalised to English: Petrol, Diesel, Electric, Hybrid Petrol-Electric, Hybrid Diesel-Electric, Hydrogen, LPG/Ethanol Petrol), `country` (from `etl/brand_countries.csv`, brand → country) and `wh_km_intake` (average non-zero consumption from the DGT file). Catalogue prices stay out of the dimension: the fiscal price lives in the fact table as `boe_price`.
 - `dw.locations` – province, municipality and postal code.
 - `dw.environmental_specifications` – `emissions_level` (EURO 6AP, EURO 5…; Excel error values such as `#ERROR!` are stored as NULL).
 - `dw.dates` – registration date and calendar attributes.
-- `dw.registrations` – fact table, **one row per vehicle/location/emissions-level/date combination**, with measures `registration_number` (number of registrations aggregated in the group), `price` (`VALOR_FISCAL`, falling back to the catalogue price, else NULL) and `co2_emissions` (average CO2 of the group).
+- `dw.registrations` – fact table, **one row per registered vehicle**, identified by (`dates_id`, `locations_id`, `vehicles_id`, `registration_number`). `registration_number` is the sequence `1..n` within the group of rows sharing model, location and date (not a licence plate). Measures: `boe_price` (`VALOR_FISCAL`, strict — NULL when the source has no fiscal value, never a catalogue fallback) and `co2_emissions` (g/km from `CO2_ITV`, NULL when absent).
+
 ## Re-run and reset
 
 ```bash
@@ -200,4 +226,4 @@ docker compose down -v              # also drop the postgres_data volume:
                                    # run the ETL again to reload the data
 ```
 
-Re-running the ETL overwrites each fact group with freshly aggregated values (same source → same result), so reloads are safe. Use `down -v` whenever the DDL itself changes, since `00_schema.sql` only runs on a fresh volume.
+Re-running the ETL upserts the same rows with the same values (same source → same result), so reloads are safe; with a glob pattern, point `REGISTRATIONS_FILE` at the same pattern to refresh the whole period. Use `down -v` whenever the DDL itself changes, since `00_schema.sql` only runs on a fresh volume.
