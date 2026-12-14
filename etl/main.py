@@ -107,6 +107,33 @@ def find_file(explicit, patterns, description):
             return sorted(matches)[0]
     return None
 
+GLOB_CHARS = "*?["
+
+def find_regs_files(explicit, patterns, description, exclude=None):
+    # A glob pattern may select several registrations files, processed in
+    # sorted (month) order; a plain name keeps the single-file behaviour.
+    spec = (explicit or "").strip()
+    if spec and any(ch in spec for ch in GLOB_CHARS):
+        matches = [p for p in sorted(DATA_DIR.glob(spec))
+                   if p.is_file() and p.suffix.lower() in {".csv", ".xlsx", ".xls"}
+                   and p != exclude]
+        if not matches:
+            raise FileNotFoundError(
+                f"{description}: the pattern '{spec}' does not match any files in {DATA_DIR}")
+        best = {}
+        for p in matches:
+            stem = p.stem
+            base = stem[:-len("_valoradas")] if stem.endswith("_valoradas") else stem
+            current = best.get(base)
+            if current is None or (p.stem.endswith("_valoradas")
+                                   and not current.stem.endswith("_valoradas")):
+                best[base] = p
+        return sorted(best.values())
+    path = find_file(spec or None, patterns, description)
+    if not path:
+        return None
+    return [path]
+
 def indexed(row):
     # Column lookup insensitive to case, spacing and accents, built once per row.
     return {norm(k): v for k, v in row.items()}
@@ -129,7 +156,7 @@ def load_brand_countries():
     path = Path(__file__).resolve().with_name("brand_countries.csv")
     mapping = {}
     if not path.is_file():
-        print(f"Aviso: no encuentro {path.name}; dw.vehicles.country quedará vacío.", file=sys.stderr)
+        print(f"Warning: file not found {path.name}; dw.vehicles.country will be empty.", file=sys.stderr)
         return mapping
     with open(path, newline="", encoding="utf-8") as fh:
         for row in csv.reader(fh):
@@ -143,6 +170,46 @@ def load_brand_countries():
     return mapping
 
 BRAND_COUNTRY = load_brand_countries()
+
+# Canonical English fuel labels. Keys are norm() forms so accents, case and
+# punctuation collapse ("Diésel" == "Diesel", "Petrol/Diesel" == "Petrol, Diesel").
+# Unknown values pass through unchanged.
+FUEL_EN = {
+    # Spanish DGT categories
+    "GASOLINA": "Petrol",
+    "DIESEL": "Diesel",
+    "ELECTRICO": "Electric",
+    "HIBRIDOGASOLINAELECTRICO": "Hybrid Petrol-Electric",
+    "HIBRIDODIESELELECTRICO": "Hybrid Diesel-Electric",
+    "GASOLINAGLPOETANOLGASOLINA": "LPG/Ethanol Petrol",
+    "HIDROGENO": "Hydrogen",
+    # Catalogue English variants
+    "PETROL": "Petrol",
+    "GAS": "Petrol",
+    "PETROLAWD": "Petrol",
+    "ELECTRIC": "Electric",
+    "HYBRID": "Hybrid Petrol-Electric",
+    "HYBRIDPETROL": "Hybrid Petrol-Electric",
+    "PETROLHYBRID": "Hybrid Petrol-Electric",
+    "HYBRIDGASELECTRIC": "Hybrid Petrol-Electric",
+    "HYBRIDELECTRIC": "Hybrid Petrol-Electric",
+    "PETROLEV": "Hybrid Petrol-Electric",
+    "PLUGINHYBRID": "Hybrid Petrol-Electric",
+    "HYBRIDPLUGIN": "Hybrid Petrol-Electric",
+    "PLUGINHYRBRID": "Hybrid Petrol-Electric",
+    "GASHYBRID": "Hybrid Petrol-Electric",
+    "DIESELHYBRID": "Hybrid Diesel-Electric",
+    "PETROLDIESEL": "Hybrid Diesel-Electric",
+    "DIESELPETROL": "Hybrid Diesel-Electric",
+    "HYDROGEN": "Hydrogen",
+    "CNGPETROL": "LPG/Ethanol Petrol",
+}
+
+def normalize_fuel(value):
+    s = clean_text(value)
+    if not s:
+        return None
+    return FUEL_EN.get(norm(s), s)
 
 def catalog_car(row):
     idx = indexed(row)
@@ -159,7 +226,7 @@ def catalog_car(row):
         "engine": clean_text(get(idx, "Engines", "engine", "MOTOR")),
         "battery_capacity": cc,
         "horse_power": integer(get(idx, "HorsePower", "horse_power", "hourse_power")),
-        "fuel_type": clean_text(get(idx, "Fuel Types", "fuel_type", "TIPO_ALIMENTACION_ITV")),
+        "fuel_type": normalize_fuel(get(idx, "Fuel Types", "fuel_type", "TIPO_ALIMENTACION_ITV")),
         "wh_km_intake": None,
         "country": None,
     }
@@ -266,7 +333,8 @@ def column(df, *names):
             return df[nm].tolist()
     return [None] * len(df)
 
-def build_vehicles(reg_df, catalog_by_key):
+def accumulate_dgt(reg_df, dgt):
+    # Fold one registrations file into the shared DGT aggregation.
     n = len(reg_df)
     marca = column(reg_df, "MARCA_ITV", "MARCA_VEHICULO_BASE", "FABRICANTE_ITV")
     modelo = column(reg_df, "MODELO_ITV", "MODELO", "VERSION_ITV", "VARIANTE_ITV")
@@ -279,7 +347,6 @@ def build_vehicles(reg_df, catalog_by_key):
     combustible = column(reg_df, "TIPO_COMBUSTIBLE", "TIPO_ALIMENTACION_ITV")
     wh = column(reg_df, "CONSUMO_WH_KM_ITV")
 
-    dgt = {}
     for i in range(n):
         brand = clean_text(marca[i])
         name = clean_text(modelo[i])
@@ -303,7 +370,7 @@ def build_vehicles(reg_df, catalog_by_key):
         if agg["hp"] is None:
             k = integer(kw[i])
             agg["hp"] = int(round(k * 1.341)) if k else integer(potencia[i])
-        fuel = clean_text(combustible[i])
+        fuel = normalize_fuel(combustible[i])
         if fuel:
             agg["fuel"][fuel] += 1
         w = number(wh[i])
@@ -311,6 +378,8 @@ def build_vehicles(reg_df, catalog_by_key):
             agg["wh_sum"] += w
             agg["wh_n"] += 1
 
+def finalize_vehicles(catalog_by_key, dgt):
+    # Merge the catalogue with the accumulated DGT data and derive fields.
     csv_keys = set(catalog_by_key)
     csv_by_brand = {}
     for key in csv_keys:
@@ -359,9 +428,9 @@ def build_vehicles(reg_df, catalog_by_key):
             rec.setdefault("wh_km_intake", None)
         rec["country"] = BRAND_COUNTRY.get(norm(rec["brand"]))
 
-    return final, dgt, matched
+    return final, matched
 
-def build_fact(reg_df, catalog_by_key):
+def build_fact(reg_df, catalog_by_key, seq_by_group=None):
     n = len(reg_df)
     marca = column(reg_df, "MARCA_ITV", "MARCA_VEHICULO_BASE", "FABRICANTE_ITV")
     modelo = column(reg_df, "MODELO_ITV", "MODELO", "VERSION_ITV", "VARIANTE_ITV")
@@ -384,7 +453,8 @@ def build_fact(reg_df, catalog_by_key):
     boe_rows = 0
     co2_rows = 0
     rows = []
-    seq_by_group = {}
+    if seq_by_group is None:
+        seq_by_group = {}
     for i in range(n):
         brand = clean_text(marca[i])
         name = clean_text(modelo[i])
@@ -394,7 +464,8 @@ def build_fact(reg_df, catalog_by_key):
             continue
         key = resolve_key((norm(brand), norm(name)), csv_keys, csv_by_brand)
         loc = (clean_text(localidad[i]), clean_text(municipio[i]),
-               clean_text(provincia[i]), integer(cod_mun[i]), integer(cp[i]))
+               clean_text(provincia[i]), integer(cod_mun[i]),
+               integer(cp[i]) or None)
         level = clean_level(nivel[i])
         boe_price = number(valor[i])
         if boe_price is not None:
@@ -414,43 +485,64 @@ def build_fact(reg_df, catalog_by_key):
 
 def run():
     cars_path = find_file(os.getenv("CARS_FILE"), ["CARDATA", "CARSDATA", "CARS", "VEHICLE"], "Dataset de coches")
-    regs_path = find_file(os.getenv("REGISTRATIONS_FILE"), ["MATRIC", "REGISTRATION", "DGT"], "Dataset de matriculaciones")
-    if not regs_path:
+    regs_paths = find_regs_files(os.getenv("REGISTRATIONS_FILE"),
+                                 ["MATRIC", "REGISTRATION", "DGT"],
+                                 "Registrations dataset", exclude=cars_path)
+    if not regs_paths:
         all_files = [p for p in DATA_DIR.iterdir() if p.is_file() and p.suffix.lower() in {".csv",".xlsx",".xls"}]
         remaining = [p for p in all_files if p != cars_path]
         if len(remaining) == 1:
-            regs_path = remaining[0]
+            regs_paths = [remaining[0]]
         elif len(all_files) == 1:
-            regs_path = all_files[0]
-    if not regs_path:
-        raise FileNotFoundError("No detecto el dataset de matriculaciones. Define REGISTRATIONS_FILE en .env.")
-    print(f"Matriculaciones: {regs_path}")
-    reg_df = read_dataset(regs_path)
+            regs_paths = [all_files[0]]
+    if not regs_paths:
+        raise FileNotFoundError("The dataset of registrations is missing; please provide a file matching the pattern ")
+    if len(regs_paths) == 1:
+        print(f"Registrations: {regs_paths[0]}")
+    else:
+        print(f"Registrations: {len(regs_paths)} files: "
+              f"{', '.join(p.name for p in regs_paths)}")
 
     catalog_by_key = {}
-    if cars_path and cars_path != regs_path:
-        print(f"Catálogo coches: {cars_path}")
+    if cars_path:
+        print(f"Car catalog: {cars_path}")
         car_df = read_dataset(cars_path)
         for _, r in car_df.iterrows():
             car = catalog_car(r.to_dict())
             if car:
                 catalog_by_key[(norm(car["brand"]), norm(car["name"]))] = car
     else:
-        print("No se encontró catálogo separado; se integrará solo el dataset de matriculaciones.")
+        print("No separate catalog found; only the registrations dataset will be integrated.")
 
-    vehicles, dgt, matched = build_vehicles(reg_df, catalog_by_key)
-    rows, skipped, boe_rows, co2_rows = build_fact(reg_df, catalog_by_key)
+    dgt = {}
+    rows = []
+    seq_by_group = {}
+    skipped = 0
+    boe_rows = 0
+    co2_rows = 0
+    total_read = 0
+    for path in regs_paths:
+        reg_df = read_dataset(path)
+        total_read += len(reg_df)
+        accumulate_dgt(reg_df, dgt)
+        file_rows, file_skipped, file_boe, file_co2 = build_fact(reg_df, catalog_by_key, seq_by_group)
+        rows.extend(file_rows)
+        skipped += file_skipped
+        boe_rows += file_boe
+        co2_rows += file_co2
+        del reg_df
 
-    dgt_matched = matched
-    print(f"Modelos: catálogo={len(catalog_by_key)} dgt={len(dgt)} "
-          f"total_dim={len(vehicles)} dgt_matcheados_con_catálogo={dgt_matched}")
+    vehicles, matched = finalize_vehicles(catalog_by_key, dgt)
+
+    print(f"Models: catalog={len(catalog_by_key)} dgt={len(dgt)} "
+          f"total_dim={len(vehicles)} dgt_matched_with_catalog={matched}")
     if dgt:
-        print(f"Match catálogo-DGT: {100 * dgt_matched / len(dgt):.1f}% de los modelos DGT")
-    print(f"Filas: leídas={len(reg_df)} descartadas={skipped} "
-          f"registros={len(rows)}")
-    total_rows = len(reg_df) - skipped
+        print(f"Match catalog-DGT: {100 * matched / len(dgt):.1f}% of the DGT models")
+    print(f"Rows: read={total_read} skipped={skipped} "
+          f"registrations={len(rows)}")
+    total_rows = total_read - skipped
     if total_rows:
-        print(f"Cobertura: boe_price={100 * boe_rows / total_rows:.1f}% "
+        print(f"Coverage: boe_price={100 * boe_rows / total_rows:.1f}% "
               f"co2={100 * co2_rows / total_rows:.1f}%")
 
     with conn() as connection:
@@ -475,9 +567,9 @@ def run():
                             env_ids[level], d, seq, emissions, boe_price)
         connection.commit()
 
-    print(f"ETL terminado. Registros cargados: {len(rows)}; "
-          f"vehículos: {len(vehicle_ids)}; ubicaciones: {len(loc_ids)}; "
-          f"fechas: {len(dates_seen)}")
+    print(f"ETL completed. Records loaded: {len(rows)}; "
+          f"vehicles: {len(vehicle_ids)}; locations: {len(loc_ids)}; "
+          f"dates: {len(dates_seen)}")
 
 if __name__ == "__main__":
     try:
