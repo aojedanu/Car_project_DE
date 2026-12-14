@@ -35,21 +35,12 @@ if __name__ == "__main__":
         r"C:\Users\34690\OneDrive\Documentos\ADRIÁN_OJEDA_NÚÑEZ_MASTER\Data_Engeniering\car_db_integration\data"
     )
 
-    total_rows = 0
-
-    print("=" * 75)
-    print(f"{'ARCHIVO':45} {'FILAS':>12} {'COLUMNAS':>12}")
-    print("=" * 75)
-
     for file_path in sorted(DATA_DIR.glob("*.xlsx")):
         df = pd.read_excel(file_path)
-
-        rows, columns = df.shape
-        total_rows += rows
-
-        print(f"{file_path.name:45} {rows:12,} {columns:12,}")
+        total_emmisions_na = df["emmission_level"].isna().sum()
+        print(f"{file_path.name:45} {total_emmisions_na:12,}")
 
     print("=" * 75)
-    print(f"{'TOTAL':45} {total_rows:12,}")
+    print(f"{'TOTAL':45} {total_emmisions_na:12,}")
     print("=" * 75)
     
