@@ -24,6 +24,18 @@ def clean_text(value):
         return None
     return s
 
+def clean_code(value):
+    # Like clean_text, but keeps short codes that read as NA text: the
+    # province code "NA" (Navarra) is a real value, not missing data.
+    if value is None:
+        return None
+    if isinstance(value, float) and pd.isna(value):
+        return None
+    s = str(value).strip()
+    if not s or s.lower() in {"nan", "none", "null", "n/a"}:
+        return None
+    return s
+
 def norm(value):
     s = clean_text(value)
     if not s:
@@ -70,10 +82,14 @@ def parse_date(value):
         return None
 
 def clean_level(value):
-    # The source contains Excel formula errors (#ERROR!, #NAME?, ...) where the
-    # emissions level is unknown; store NULL instead of the error text.
+    # The source contains Excel formula errors (#ERROR!, #NAME?, ...) and
+    # cached 0s from unevaluated "=6EA"-style formulas where the emissions
+    # level is unknown; store NULL instead, or the real code after "=".
     s = clean_text(value)
     if not s:
+        return None
+    s = s.lstrip("=").strip()
+    if not s or s in {"0", "0.0"}:
         return None
     if re.fullmatch(r"#[A-Z]+[!?]", s):
         return None
@@ -82,12 +98,12 @@ def clean_level(value):
 def read_dataset(path):
     suffix = path.suffix.lower()
     if suffix in {".xlsx", ".xls"}:
-        df = pd.read_excel(path, dtype=object)
+        df = pd.read_excel(path, dtype=object, keep_default_na=False)
     elif suffix in {".csv", ".txt"}:
         try:
-            df = pd.read_csv(path, dtype=object, sep=None, engine="python", encoding="utf-8-sig")
+            df = pd.read_csv(path, dtype=object, sep=None, engine="python", encoding="utf-8-sig", keep_default_na=False)
         except UnicodeDecodeError:
-            df = pd.read_csv(path, dtype=object, sep=None, engine="python", encoding="latin-1")
+            df = pd.read_csv(path, dtype=object, sep=None, engine="python", encoding="latin-1", keep_default_na=False)
     else:
         raise ValueError(f"Formato no soportado: {path}")
     df.columns = [str(c).strip() for c in df.columns]
@@ -464,7 +480,7 @@ def build_fact(reg_df, catalog_by_key, seq_by_group=None):
             continue
         key = resolve_key((norm(brand), norm(name)), csv_keys, csv_by_brand)
         loc = (clean_text(localidad[i]), clean_text(municipio[i]),
-               clean_text(provincia[i]), integer(cod_mun[i]),
+               clean_code(provincia[i]), integer(cod_mun[i]),
                integer(cp[i]) or None)
         level = clean_level(nivel[i])
         boe_price = number(valor[i])
