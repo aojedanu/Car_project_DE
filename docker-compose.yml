@@ -50,7 +50,7 @@ services:
       DB_NAME: ${POSTGRES_DB:-car_dw}
       DB_USER: ${POSTGRES_USER:-car_user}
       DB_PASSWORD: ${POSTGRES_PASSWORD}
-    command: ["python", "tests/test_data_quality.py"]
+    command: ["python", "Test/quality_chacks.py"]
     profiles: ["etl"]
     restart: "no"
 
