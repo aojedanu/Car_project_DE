@@ -53,6 +53,25 @@ services:
     command: ["python", "Test/quality_chacks.py"]
     profiles: ["etl"]
     restart: "no"
+  
+  reverse_etl:
+    build: .
+    container_name: car_integrated_reverse_etl
+    depends_on:
+      data_quality:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-car_dw}
+      DB_USER: ${POSTGRES_USER:-car_user}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      CO2_HIGH: ${CO2_HIGH:-150}
+    command: ["python", "etl/reverse_etl.py"]
+    profiles: ["etl"]
+    restart: "no"
 
 volumes:
   postgres_data:
+
+
