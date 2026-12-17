@@ -8,7 +8,7 @@ This snapshot is fully reproducible: it contains the source code (`docker-compos
 
 ```
 Car_project_DE/
-├── docker-compose.yml       # Services: postgres + etl (profile "etl")
+├── docker-compose.yml       # Services: postgres + etl + data_quality + reverse_etl (profile "etl")
 ├── Dockerfile               # Python 3.12 image that runs the ETL
 ├── requirements.txt         # pandas, openpyxl, psycopg
 ├── .env                     # Local configuration (create it, see below; ignored by Git)
@@ -16,7 +16,10 @@ Car_project_DE/
 │   └── 00_schema.sql        # DDL: creates schema `dw` and all tables
 ├── etl/
 │   ├── main.py              # ETL/ELT pipeline (reads data, inserts into dw.*)
+│   ├── reverse_etl.py       # Derives dw.registrations.buyer_profile (runs after the tests)
 │   └── brand_countries.csv  # Brand → country mapping for dw.vehicles.country
+├── Test/
+│   └── quality_chacks.py    # 24 SQL assertions → dw.data_quality_logs
 └── data/                    # Datasets are copied here (ignored by Git)
     ├── CarsDatasets2025.csv                      # Car catalogue
     ├── matriculaciones_2025XX.xlsx               # Raw DGT registrations, one file per month (reference)
@@ -50,6 +53,7 @@ CARS_FILE=CarsDatasets2025.csv
 | `POSTGRES_PORT` | `5432` | Host port published by Postgres (used by pgAdmin). |
 | `REGISTRATIONS_FILE` | `matriculaciones_202501_valoradas.xlsx` | File **or glob pattern** in `data/` with the registration records (valoradas version). |
 | `CARS_FILE` | `CarsDatasets2025.csv` | File in `data/` with the car catalogue. |
+| `CO2_HIGH` | `150` | CO2 threshold (g/km) used by the reverse ETL for the high-CO2 profile. |
 
 `.env` is ignored by Git and never committed. Keep the password consistent with what you use in pgAdmin.
 
@@ -105,16 +109,16 @@ docker compose up -d
 # 2. Check that Postgres is healthy
 docker compose ps
 
-# 3. Run the ETL
+# 3. Run the full chain: ETL → data quality tests → reverse ETL
 docker compose --profile etl up --build -d
 
-# 4. Follow the ETL output until it finishes
-docker compose logs -f etl
+# 4. Follow the output until the whole chain finishes
+docker compose logs -f etl data_quality reverse_etl
 ```
 
-The ETL is registered behind the Compose profile `etl`, so a plain `docker compose up -d` only starts PostgreSQL with an empty schema.
+The three application services are registered behind the Compose profile `etl`, so a plain `docker compose up -d` only starts PostgreSQL with an empty schema. They are chained with `depends_on`: `data_quality` waits for `etl` to finish successfully and `reverse_etl` waits for `data_quality`, so the single command above runs the whole pipeline in order.
 
-When the load succeeds the logs end with:
+When the load succeeds, the `etl` service log ends with:
 
 ```
 ETL terminado. Registros cargados: <N>; vehículos: <N>; ubicaciones: <N>; fechas: <N>
@@ -128,6 +132,34 @@ Notes:
 - With a glob pattern all matching files are read in one run and committed together.
 - `sql/00_schema.sql` is mounted into `/docker-entrypoint-initdb.d`, so it only executes on the first initialisation of the `postgres_data` volume. Use `docker compose down -v` (see below) if you need to reapply the DDL from scratch.
 - A one-off run is also supported: `docker compose --profile etl run --build --rm etl`.
+
+## Data quality tests
+
+`Test/quality_chacks.py` runs 24 SQL assertions in three families:
+
+- **Integrity** – mandatory brand and model, no orphan facts (fact → vehicles, locations, environmental_specifications, dates).
+- **Domain** – weight, seats, power, CO2 and price ≥ 0, postal code in (0, 100000], emission level not empty.
+- **Volume** – the five tables are non-empty and the date attributes (date_id, month, day, day of week) stay coherent.
+
+It runs automatically after the ETL inside the `etl` profile chain, or on its own:
+
+```bash
+docker compose --profile etl run --build data_quality
+```
+
+Every assertion writes a row to `dw.data_quality_logs` (created automatically by the runner) with its result, so a clean run shows `failures = 0` for all 24 checks.
+
+## Reverse ETL
+
+`etl/reverse_etl.py` classifies each registration into a `buyer_profile` segment (economic, accessible electrified, combustion standard, premium electrified, premium combustion, high CO2, unclassified) from its BOE price and CO2 emissions, and writes the segment back into `dw.registrations.buyer_profile`. The column is added automatically if it does not exist yet, and the CO2 threshold is configurable with `CO2_HIGH` (default `150`).
+
+It runs automatically after the quality tests in the `etl` profile chain, or on its own:
+
+```bash
+docker compose --profile etl run --build reverse_etl
+```
+
+When it finishes it prints the distribution of registrations per profile.
 
 ## Connect with pgAdmin
 
@@ -214,7 +246,8 @@ Schema summary (`dw`):
 - `dw.locations` – province, municipality and postal code.
 - `dw.environmental_specifications` – `emissions_level` (EURO 6AP, EURO 5…; Excel error values such as `#ERROR!` are stored as NULL).
 - `dw.dates` – registration date and calendar attributes.
-- `dw.registrations` – fact table, **one row per registered vehicle**, identified by (`dates_id`, `locations_id`, `vehicles_id`, `registration_number`). `registration_number` is the sequence `1..n` within the group of rows sharing model, location and date (not a licence plate). Measures: `boe_price` (`VALOR_FISCAL`, strict — NULL when the source has no fiscal value, never a catalogue fallback) and `co2_emissions` (g/km from `CO2_ITV`, NULL when absent).
+- `dw.registrations` – fact table, **one row per registered vehicle**, identified by (`dates_id`, `locations_id`, `vehicles_id`, `registration_number`). `registration_number` is the sequence `1..n` within the group of rows sharing model, location and date (not a licence plate). Measures: `boe_price` (`VALOR_FISCAL`, strict — NULL when the source has no fiscal value, never a catalogue fallback), `co2_emissions` (g/km from `CO2_ITV`, NULL when absent) and `buyer_profile` (text segment written back by the reverse ETL).
+- `dw.data_quality_logs` – support table created by the quality runner: one row per assertion execution (check name, category, result, timestamp). It is not part of the star schema.
 
 ## Re-run and reset
 
